@@ -7,6 +7,8 @@ import dataclasses
 import json
 import multiprocessing
 import os
+import posixpath
+import shlex
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,10 +20,18 @@ from typing import NamedTuple
 from unittest.mock import Mock, call
 
 import pytest
-from deepagents.backends.protocol import FILE_NOT_FOUND, INVALID_PATH, IS_DIRECTORY, PERMISSION_DENIED
+from deepagents.backends.protocol import (
+    FILE_NOT_FOUND,
+    INVALID_PATH,
+    IS_DIRECTORY,
+    PERMISSION_DENIED,
+    FileDownloadResponse,
+    FileUploadResponse,
+)
 
 from octop_harness.backends import CubeSandbox, resolve_backend, spec_supports_execution
 from octop_harness.backends import cube_sandbox as backend
+from octop_harness.backends.cube_workspace import CubeWorkspaceBackup, CubeWorkspaceError
 
 
 class MockCommandExitError(Exception):
@@ -494,3 +504,267 @@ def test_stat_and_bounded_reads_map_workspace_paths(sandbox: Mock) -> None:
     assert remote.stat_file("../escape") is None
     assert remote.read_bytes_range("../escape", max_bytes=16) is None
     assert remote.read_text_bounded("../escape") is None
+
+
+class _DictStorage:
+    """Minimal object storage used by user-scope restore tests."""
+
+    def __init__(self, files: dict[str, bytes] | None = None, *, fail_downloads: bool = False) -> None:
+        self.files = dict(files or {})
+        self.fail_downloads = fail_downloads
+        self.download_calls = 0
+
+    def glob_info(self, _pattern: str, path: str = "/") -> list[dict[str, object]]:
+        prefix = path.rstrip("/") + "/"
+        return [{"path": key, "is_dir": False} for key in sorted(self.files) if key.startswith(prefix)]
+
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        self.download_calls += 1
+        if self.fail_downloads:
+            return [FileDownloadResponse(path=path, content=None, error="storage unavailable") for path in paths]
+        return [
+            FileDownloadResponse(
+                path=path,
+                content=self.files.get(path),
+                error=None if path in self.files else "file_not_found",
+            )
+            for path in paths
+        ]
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        self.files.update(files)
+        return [FileUploadResponse(path=path) for path, _ in files]
+
+
+class _WorkspaceFiles:
+    def __init__(self, sandbox: _WorkspaceSandbox) -> None:
+        self._sandbox = sandbox
+
+    def read(self, path: str, *, format: str = "bytes") -> bytes:
+        del format
+        if path not in self._sandbox.store:
+            raise FileNotFoundError(path)
+        return self._sandbox.store[path]
+
+    def write(self, path: str, content: bytes) -> None:
+        self._sandbox.store[path] = bytes(content)
+
+
+class _WorkspaceCommands:
+    def __init__(self, sandbox: _WorkspaceSandbox) -> None:
+        self._sandbox = sandbox
+
+    def run(self, command: str, timeout: int | None = None) -> SimpleNamespace:
+        del timeout
+        self._sandbox.commands_run.append(command)
+        tokens = shlex.split(command)
+        if tokens[:2] == ["mkdir", "-p"]:
+            path = tokens[-1]
+            while path not in {"/", ""}:
+                self._sandbox.dirs.add(path)
+                path = posixpath.dirname(path)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        if tokens[:1] == ["rmdir"]:
+            path = tokens[-1].rstrip("/")
+            occupied = any(key == path or key.startswith(path + "/") for key in self._sandbox.store) or any(
+                d.startswith(path + "/") for d in self._sandbox.dirs
+            )
+            if occupied or path not in self._sandbox.dirs:
+                return SimpleNamespace(stdout="", stderr="not empty", exit_code=1)
+            self._sandbox.dirs.discard(path)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        if tokens[:1] == ["rm"]:
+            path = tokens[-1].rstrip("/")
+            for key in [k for k in self._sandbox.store if k == path or k.startswith(path + "/")]:
+                del self._sandbox.store[key]
+            self._sandbox.dirs = {d for d in self._sandbox.dirs if d != path and not d.startswith(path + "/")}
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        if tokens[:1] == ["mv"]:
+            src, dest = tokens[2].rstrip("/"), tokens[3].rstrip("/")
+            for key in [k for k in self._sandbox.store if k == src or k.startswith(src + "/")]:
+                value = self._sandbox.store.pop(key)
+                self._sandbox.store[dest + key[len(src) :]] = value
+            self._sandbox.dirs = {d for d in self._sandbox.dirs if d != src and not d.startswith(src + "/")}
+            self._sandbox.dirs.add(dest)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+
+class _WorkspaceSandbox:
+    sandbox_id = "cube-workspace-restore"
+
+    def __init__(self) -> None:
+        self.store: dict[str, bytes] = {}
+        self.dirs: set[str] = set()
+        self.commands_run: list[str] = []
+        self.kill_count = 0
+        self.files = _WorkspaceFiles(self)
+        self.commands = _WorkspaceCommands(self)
+
+    def kill(self) -> None:
+        self.kill_count += 1
+
+
+class _WorkspaceSdkState:
+    def __init__(self) -> None:
+        self.sandbox = _WorkspaceSandbox()
+        self.records: list[dict[str, object]] = []
+        self.create_count = 0
+
+    def record_existing(self) -> None:
+        self.records.append(
+            {
+                "sandboxID": self.sandbox.sandbox_id,
+                "metadata": {"octop_user": "alice", "octop_agent": "agent-a", "octop_scope": "user"},
+            }
+        )
+
+
+@pytest.fixture
+def workspace_managed_sdk(monkeypatch: pytest.MonkeyPatch) -> _WorkspaceSdkState:
+    lock = Lock()
+    state = _WorkspaceSdkState()
+    sandbox = state.sandbox
+
+    @contextmanager
+    def creation_lock(_dsn: str, _identity: dict[str, str]):
+        with lock:
+            yield
+
+    def create(**kwargs: object) -> _WorkspaceSandbox:
+        state.create_count += 1
+        state.records.append({"sandboxID": sandbox.sandbox_id, "metadata": kwargs["metadata"]})
+        return sandbox
+
+    sdk = SimpleNamespace(
+        __name__="cubesandbox",
+        SandboxNotFoundError=MockNotFoundError,
+        Config=lambda **kwargs: SimpleNamespace(**kwargs),
+        Sandbox=SimpleNamespace(
+            create=create,
+            list_v2=lambda **_: list(state.records),
+            connect=lambda *_args, **_kwargs: sandbox,
+        ),
+    )
+    monkeypatch.setattr(backend, "_load_sdk", lambda _: sdk)
+    monkeypatch.setattr(backend, "_creation_lock", creation_lock)
+    return state
+
+
+def _user_backend(agent: str, storage: _DictStorage, state: _WorkspaceSdkState) -> CubeSandbox:
+    return CubeSandbox(
+        octop_user="alice",
+        octop_agent=agent,
+        octop_scope="user",
+        lock_dsn="fixture",
+        workspace_backup=CubeWorkspaceBackup(
+            storage=storage,
+            prefix=f"/cube-workspaces/alice/{agent}",
+            sandbox_dir=f"/workspace/agents/{agent}",
+        ),
+    )
+
+
+def test_user_scope_restores_each_agent_lazily_in_shared_sandbox(
+    workspace_managed_sdk: _WorkspaceSdkState,
+) -> None:
+    state = workspace_managed_sdk
+    storage_a = _DictStorage({"/cube-workspaces/alice/agent-a/notes/a.txt": b"A"})
+    storage_b = _DictStorage({"/cube-workspaces/alice/agent-b/notes/b.txt": b"B"})
+
+    first = _user_backend("agent-a", storage_a, state)
+    assert first.sandbox_workspace_dir == "/workspace/agents/agent-a"
+    assert state.create_count == 1
+    assert state.sandbox.store["/workspace/agents/agent-a/notes/a.txt"] == b"A"
+    assert state.sandbox.store.get("/workspace/.octop/restored/agent-a.json")
+
+    second = _user_backend("agent-b", storage_b, state)
+    assert second.sandbox_workspace_dir == "/workspace/agents/agent-b"
+    assert state.create_count == 1
+    assert state.sandbox.store["/workspace/agents/agent-a/notes/a.txt"] == b"A"
+    assert state.sandbox.store["/workspace/agents/agent-b/notes/b.txt"] == b"B"
+    assert state.sandbox.store.get("/workspace/.octop/restored/agent-b.json")
+
+    # A later attach reuses the marker instead of downloading the backup again.
+    _user_backend("agent-a", storage_a, state)
+    assert storage_a.download_calls == 1
+    first.close()
+    second.close()
+
+
+def test_user_scope_restore_does_not_overwrite_non_empty_workspace(
+    workspace_managed_sdk: _WorkspaceSdkState,
+) -> None:
+    state = workspace_managed_sdk
+    state.record_existing()
+    state.sandbox.store["/workspace/agents/agent-a/existing.txt"] = b"keep"
+    state.sandbox.store["/workspace/legacy.txt"] = b"legacy"
+    storage = _DictStorage({"/cube-workspaces/alice/agent-a/from-backup.txt": b"old"})
+
+    _user_backend("agent-a", storage, state).close()
+
+    assert state.sandbox.store["/workspace/agents/agent-a/existing.txt"] == b"keep"
+    assert "/workspace/agents/agent-a/from-backup.txt" not in state.sandbox.store
+    assert state.sandbox.store["/workspace/legacy.txt"] == b"legacy"
+    assert state.sandbox.store.get("/workspace/.octop/restored/agent-a.json")
+    assert storage.download_calls == 0
+
+
+def test_user_scope_restore_failure_keeps_existing_sandbox_and_retries(
+    workspace_managed_sdk: _WorkspaceSdkState,
+) -> None:
+    state = workspace_managed_sdk
+    state.record_existing()
+    storage = _DictStorage(
+        {"/cube-workspaces/alice/agent-a/notes/a.txt": b"A"},
+        fail_downloads=True,
+    )
+
+    with pytest.raises(CubeWorkspaceError, match="cannot read"):
+        _user_backend("agent-a", storage, state)
+
+    assert state.sandbox.kill_count == 0
+    assert state.create_count == 0
+    assert "/workspace/agents/agent-a/notes/a.txt" not in state.sandbox.store
+    assert not any(key.startswith("/workspace/.octop/staging/agent-a") for key in state.sandbox.store)
+    assert "/workspace/.octop/restored/agent-a.json" not in state.sandbox.store
+
+    storage.fail_downloads = False
+    _user_backend("agent-a", storage, state).close()
+    assert state.sandbox.store["/workspace/agents/agent-a/notes/a.txt"] == b"A"
+    assert state.sandbox.store.get("/workspace/.octop/restored/agent-a.json")
+
+
+def test_user_scope_restore_failure_on_new_sandbox_destroys_it(
+    workspace_managed_sdk: _WorkspaceSdkState,
+) -> None:
+    state = workspace_managed_sdk
+    storage = _DictStorage({"/cube-workspaces/alice/agent-a/a.txt": b"A"}, fail_downloads=True)
+    with pytest.raises(CubeWorkspaceError, match="cannot read"):
+        _user_backend("agent-a", storage, state)
+    assert state.create_count == 1
+    assert state.sandbox.kill_count == 1
+
+
+def test_reuse_only_skips_user_scope_restore_and_workspace_creation(
+    workspace_managed_sdk: _WorkspaceSdkState,
+) -> None:
+    state = workspace_managed_sdk
+    state.record_existing()
+    storage = _DictStorage({"/cube-workspaces/alice/agent-a/a.txt": b"A"})
+    remote = CubeSandbox(
+        octop_user="alice",
+        octop_agent="agent-a",
+        octop_scope="user",
+        lock_dsn="fixture",
+        workspace_backup=CubeWorkspaceBackup(
+            storage=storage,
+            prefix="/cube-workspaces/alice/agent-a",
+            sandbox_dir="/workspace/agents/agent-a",
+        ),
+        reuse_only=True,
+    )
+    assert remote.sandbox_workspace_dir == "/workspace/agents/agent-a"
+    assert "/workspace/agents/agent-a" not in state.sandbox.dirs
+    assert storage.download_calls == 0
+    assert not state.sandbox.store

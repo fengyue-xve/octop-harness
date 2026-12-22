@@ -15,7 +15,12 @@ from deepagents.backends.protocol import FileDownloadResponse, FileUploadRespons
 
 from octop_harness.backends import CubeSandbox, MountedCompositeBackend, resolve_backend
 from octop_harness.backends import cube_workspace as module
-from octop_harness.backends.cube_workspace import CubeWorkspaceBackup, CubeWorkspaceError, default_workspace_prefix
+from octop_harness.backends.cube_workspace import (
+    CubeWorkspaceBackup,
+    CubeWorkspaceError,
+    agent_workspace_root,
+    default_workspace_prefix,
+)
 from octop_harness.backends.workspace import BackendWorkspace
 
 
@@ -101,7 +106,20 @@ def test_prefix_and_path_mapping() -> None:
     assert backup.storage_path("/notes/today.md") == "/cube-workspaces/u/a/notes/today.md"
     assert backup.sandbox_path("notes/today.md") == "/workspace/notes/today.md"
     assert default_workspace_prefix("u", "a", "agent") == "/cube-workspaces/u/a"
-    assert default_workspace_prefix("u", "a", "user") == "/cube-workspaces/u/_shared"
+    assert default_workspace_prefix("u", "a", "user") == "/cube-workspaces/u/a"
+    assert default_workspace_prefix("u", "a", "user", base_prefix="/backups/") == "/backups/u/a"
+    assert agent_workspace_root("/workspace", "a", "user") == "/workspace/agents/a"
+    assert agent_workspace_root("/data/ws", "a", "agent") == "/data/ws"
+
+
+def test_restore_supports_a_staging_target() -> None:
+    storage = FakeStorage({"/cube-workspaces/u/a/notes/today.md": b"hello"})
+    sandbox = FakeSandbox()
+    backup = CubeWorkspaceBackup(storage=storage, prefix="/cube-workspaces/u/a")
+    stage = "/workspace/.octop/staging/agent-a"
+    assert backup.sandbox_path("notes/today.md", target_dir=stage) == f"{stage}/notes/today.md"
+    assert backup.restore(sandbox, target_dir=stage) == 1
+    assert sandbox.written == [(f"{stage}/notes/today.md", b"hello")]
 
 
 def test_restore_only_takes_its_own_prefix() -> None:
@@ -177,6 +195,38 @@ def test_backup_is_wired_into_a_managed_sandbox(monkeypatch: pytest.MonkeyPatch)
     assert captured["prefix"] == "/cube-workspaces/alice/bot-1"
     assert captured["sandbox_dir"] == "/workspace"
     assert remote._workspace_backup.prefix == "/cube-workspaces/alice/bot-1"
+
+
+def test_user_scope_backup_is_isolated_per_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_from_spec(spec: dict[str, Any], **kwargs: Any) -> CubeWorkspaceBackup:
+        captured.update(spec=spec, **kwargs)
+        return CubeWorkspaceBackup(
+            storage=FakeStorage(),
+            prefix=kwargs["prefix"],
+            sandbox_dir=kwargs["sandbox_dir"],
+        )
+
+    monkeypatch.setattr(module, "workspace_backup_from_spec", fake_from_spec)
+    remote = resolve_backend(
+        {
+            "type": "cubesandbox",
+            "sandbox": FakeSandbox(),
+            "octop_user": "alice",
+            "octop_agent": "bot-1",
+            "octop_scope": "user",
+            "workspace_backup": {"type": "cos", "bucket": "artifacts"},
+            "workspace_backup_path": "/data",
+            "workspace_backup_prefix": "/backups",
+        }
+    )
+
+    assert isinstance(remote, CubeSandbox)
+    assert captured["prefix"] == "/backups/alice/bot-1"
+    assert captured["sandbox_dir"] == "/data/agents/bot-1"
+    assert remote.sandbox_workspace_dir == "/data/agents/bot-1"
+    assert remote._workspace_backup.prefix == "/backups/alice/bot-1"
 
 
 def test_backup_options_reject_incomplete_specs() -> None:
@@ -379,3 +429,44 @@ def test_host_workspace_prefix_remaps_to_sandbox_dir_but_external_abs_paths_stay
     assert ws.resolve_path("/tmp/outside.txt") == "/tmp/outside.txt"
     ws.upload_bytes(str(host_ws / "inbound" / "doc.pdf"), b"pdf")
     assert sdk_sandbox.store == {"/workspace/inbound/doc.pdf": b"pdf"}
+
+
+def test_user_scope_agents_share_sandbox_but_not_workspace_or_backup() -> None:
+    shared = _InMemorySdkSandbox()
+    storage_a = FakeStorage()
+    storage_b = FakeStorage()
+    remote_a = CubeSandbox(
+        sandbox=shared,
+        octop_user="alice",
+        octop_agent="agent-a",
+        octop_scope="user",
+        workspace_backup=CubeWorkspaceBackup(
+            storage=storage_a,
+            prefix="/cube-workspaces/alice/agent-a",
+            sandbox_dir="/workspace/agents/agent-a",
+        ),
+    )
+    remote_b = CubeSandbox(
+        sandbox=shared,
+        octop_user="alice",
+        octop_agent="agent-b",
+        octop_scope="user",
+        workspace_backup=CubeWorkspaceBackup(
+            storage=storage_b,
+            prefix="/cube-workspaces/alice/agent-b",
+            sandbox_dir="/workspace/agents/agent-b",
+        ),
+    )
+
+    assert remote_a.sandbox_workspace_dir == "/workspace/agents/agent-a"
+    assert remote_b.sandbox_workspace_dir == "/workspace/agents/agent-b"
+    assert remote_a.upload_files([("/shared.txt", b"A")])[0].error is None
+    assert remote_b.upload_files([("/shared.txt", b"B")])[0].error is None
+    assert shared.store == {
+        "/workspace/agents/agent-a/shared.txt": b"A",
+        "/workspace/agents/agent-b/shared.txt": b"B",
+    }
+    assert remote_a.archive_workspace() == 1
+    assert remote_b.archive_workspace() == 1
+    assert storage_a.files == {"/cube-workspaces/alice/agent-a/shared.txt": b"A"}
+    assert storage_b.files == {"/cube-workspaces/alice/agent-b/shared.txt": b"B"}

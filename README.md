@@ -56,11 +56,22 @@ compatibility SDK. Resolve a backend with
 Set `CUBE_API_URL`, the SDK's API key environment variable, and
 `OCTOP_CUBESANDBOX_LOCK_DSN` on the harness host. Managed hosts must share the
 lock database. The default `octop_scope` of `agent` reuses a sandbox per agent.
-Use `user` to share the workspace across that user's agents. Closing a backend
-releases its connection. Call `destroy()` to terminate the sandbox explicitly.
+Use `user` to share the sandbox across that user's agents; each agent still gets
+an isolated workspace at `<workspace_backup_path>/agents/<octop_agent>` (default
+`/workspace/agents/<octop_agent>`), restored lazily the first time that agent
+attaches to the shared sandbox. Closing a backend releases its connection. Call
+`destroy()` to terminate the sandbox explicitly.
 Add `workspace_backup` (a nested backend spec such as `{"type": "cos", "bucket": "..."}`)
-to mirror the sandbox workspace into object storage: it is copied into every freshly
-created sandbox, and `archive_workspace()` pushes it back before the sandbox goes away.
+to mirror each agent workspace into object storage. Backups are isolated per
+agent under `<workspace_backup_prefix>/<octop_user>/<octop_agent>` (the default
+prefix root is `/cube-workspaces`; `workspace_backup_path` is the base workspace
+directory). `archive_workspace()` pushes changes back before the sandbox goes
+away. In `user` scope the shell is still shared: `execute()` can reach other
+agents' directories, so file-API isolation is not a security boundary; use
+`agent` scope for hard isolation. Legacy `user`-scope data in the shared
+`/workspace` root or `/cube-workspaces/<user>/_shared` prefix is left untouched;
+copy it to per-agent layouts with
+`python -m octop_harness.backends.cube_migrate` (dry-run unless `--apply` is passed).
 
 ### E2B-compatible sandbox
 

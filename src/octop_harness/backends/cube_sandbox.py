@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import logging
 import os
 import shlex
 from collections.abc import Callable, Iterator
@@ -25,11 +26,22 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends.cube_workspace import (
+    DEFAULT_WORKSPACE_BASE,
+    CubeWorkspaceError,
+    agent_workspace_root,
+    normalize_workspace_base,
+    validate_path_segment,
+)
 from octop_harness.backends.utils import (
     sandbox_read_bytes_range,
     sandbox_read_text_bounded,
     sandbox_stat_file,
 )
+
+logger = logging.getLogger(__name__)
+
+_LAYOUT_VERSION = "agents-v1"
 
 
 def _load_sdk(preferred: str | None) -> Any:
@@ -51,6 +63,23 @@ def _virtual_path(path: str) -> PurePosixPath:
     return parsed
 
 
+def _workspace_base_for(
+    octop_scope: str,
+    octop_agent: str | None,
+    workspace_backup: Any | None,
+    workspace_base: str | None,
+) -> str:
+    if workspace_base is not None:
+        return normalize_workspace_base(workspace_base)
+    if workspace_backup is None:
+        return DEFAULT_WORKSPACE_BASE
+    backup_dir = normalize_workspace_base(str(workspace_backup.sandbox_dir))
+    suffix = f"/agents/{octop_agent}"
+    if octop_scope == "user" and octop_agent and backup_dir.endswith(suffix):
+        return normalize_workspace_base(backup_dir[: -len(suffix)] or "/")
+    return backup_dir
+
+
 class CubeSandboxMissingError(LookupError):
     """No remote sandbox matches the requested Octop workspace."""
 
@@ -61,10 +90,12 @@ class CubeSandbox(BaseSandbox):
     The native SDK takes precedence when installed. Each backend receives its
     own connection settings. Closing the backend releases the local handle.
 
-    Agent files live under :attr:`sandbox_workspace_dir` (default ``/workspace``).
-    The directory is created when the sandbox is attached. Virtual paths such as
-    ``/inbound/note.txt`` are written there, and ``execute`` uses that directory
-    as its working directory. Object-storage backup archives the same tree.
+    Agent files live under :attr:`sandbox_workspace_dir` (default ``/workspace``;
+    in ``user`` scope each agent gets ``<base>/agents/<agent>`` inside the shared
+    sandbox). The directory is created when the sandbox is attached. Virtual
+    paths such as ``/inbound/note.txt`` are written there, and ``execute`` uses
+    that directory as its working directory. Object-storage backup archives the
+    same tree.
     """
 
     sandbox_fs = True
@@ -88,6 +119,7 @@ class CubeSandbox(BaseSandbox):
         lock_dsn: str | None = None,
         restore_workspace: Callable[[CubeSandbox], None] | None = None,
         workspace_backup: Any | None = None,
+        workspace_base: str | None = None,
         reuse_only: bool = False,
     ) -> None:
         if timeout <= 0 or command_timeout <= 0:
@@ -98,11 +130,28 @@ class CubeSandbox(BaseSandbox):
             raise ValueError("octop_scope must be 'agent' or 'user'")
         if bool(octop_user) != bool(octop_agent):
             raise ValueError("octop_user and octop_agent must be configured together")
+        if octop_user and octop_agent:
+            validate_path_segment(octop_user, "octop_user")
+            validate_path_segment(octop_agent, "octop_agent")
+        base = _workspace_base_for(octop_scope, octop_agent, workspace_backup, workspace_base)
+        self._octop_user = octop_user
+        self._octop_agent = octop_agent
+        self._octop_scope = octop_scope
+        self._workspace_base = base
+        self._sandbox_workspace_dir = (
+            agent_workspace_root(base, octop_agent, "user") if octop_scope == "user" and octop_agent else base
+        )
         if workspace_backup is not None:
             if restore_workspace is not None:
                 raise ValueError("Pass either restore_workspace or workspace_backup, not both")
             if not (octop_user and octop_agent):
                 raise ValueError("workspace_backup requires managed sandbox metadata (octop_user and octop_agent)")
+            backup_dir = normalize_workspace_base(str(workspace_backup.sandbox_dir))
+            if backup_dir != self._sandbox_workspace_dir:
+                raise ValueError(
+                    f"workspace_backup.sandbox_dir {backup_dir!r} does not match the agent workspace root "
+                    f"{self._sandbox_workspace_dir!r}"
+                )
             restore_workspace = workspace_backup.restore
         self._workspace_backup = workspace_backup
         self._connection = self._connection_options(api_url, api_key, sandbox_domain, proxy_node_ip)
@@ -162,24 +211,36 @@ class CubeSandbox(BaseSandbox):
             del identity["octop_agent"]
         with _creation_lock(dsn, identity):
             sandbox = self._connect_existing(identity)
+            created = False
             if sandbox is not None:
-                self._attach(sandbox)
-                return
+                self._attach(sandbox, ensure_workspace=not reuse_only)
+            else:
+                if reuse_only:
+                    raise CubeSandboxMissingError("No CubeSandbox exists for this Octop workspace")
+                self._attach(self._create(template, timeout, metadata))
+                created = True
             if reuse_only:
-                raise CubeSandboxMissingError("No CubeSandbox exists for this Octop workspace")
-            self._attach(self._create(template, timeout, metadata))
-            if restore_workspace is not None:
+                return
+            if metadata["octop_scope"] == "user" and self._workspace_backup is not None:
+                try:
+                    self._restore_user_workspace()
+                except Exception:
+                    if created:
+                        self.destroy()
+                    raise
+            elif restore_workspace is not None and created:
                 try:
                     restore_workspace(self)
                 except Exception:
                     self.destroy()
                     raise
 
-    def _attach(self, sandbox: Any) -> None:
+    def _attach(self, sandbox: Any, *, ensure_workspace: bool = True) -> None:
         self._sandbox: Any = sandbox
         self._id = str(sandbox.sandbox_id)
         self._kill = sandbox.kill
-        self._ensure_workspace_dir()
+        if ensure_workspace:
+            self._ensure_workspace_dir()
 
     def _ensure_workspace_dir(self) -> None:
         """Create the guest workspace directory. Does not depend on it already existing."""
@@ -232,7 +293,110 @@ class CubeSandbox(BaseSandbox):
     @property
     def sandbox_workspace_dir(self) -> str:
         """Return the persistent workspace path inside the guest."""
-        return self._workspace_backup.sandbox_dir if self._workspace_backup is not None else "/workspace"
+        return self._sandbox_workspace_dir
+
+    @property
+    def _state_dir(self) -> str:
+        """Internal per-sandbox state outside every agent workspace root."""
+        return f"{self._workspace_base}/.octop"
+
+    def _restore_marker_path(self) -> str:
+        return f"{self._state_dir}/restored/{self._octop_agent}.json"
+
+    def _staging_dir(self) -> str:
+        return f"{self._state_dir}/staging/{self._octop_agent}"
+
+    def _read_restore_marker(self) -> dict[str, Any] | None:
+        files = getattr(self._handle(), "files", None)
+        if files is None:
+            return None
+        try:
+            raw = files.read(self._restore_marker_path(), format="bytes")
+        except Exception as exc:
+            if (
+                isinstance(exc, FileNotFoundError)
+                or self._sdk_error(exc, "FilesystemNotFoundError", "FileNotFoundException")
+                or "no such file" in str(exc).lower()
+                or "does not exist" in str(exc).lower()
+            ):
+                return None
+            raise
+        try:
+            data = json.loads(bytes(raw).decode("utf-8"))
+        except (TypeError, ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _restore_marker_matches(self) -> bool:
+        if self._workspace_backup is None:
+            return False
+        marker = self._read_restore_marker()
+        return bool(
+            marker and marker.get("prefix") == self._workspace_backup.prefix and marker.get("layout") == _LAYOUT_VERSION
+        )
+
+    def _write_restore_marker(self) -> None:
+        marker = self._restore_marker_path()
+        parent = str(PurePosixPath(marker).parent)
+        result = self._run(f"mkdir -p -- {shlex.quote(parent)}")
+        if result.exit_code != 0:
+            raise CubeWorkspaceError(f"cannot create restore marker directory {parent}: {result.output.strip()}")
+        prefix = self._workspace_backup.prefix if self._workspace_backup is not None else ""
+        payload = json.dumps({"layout": _LAYOUT_VERSION, "prefix": prefix}).encode("utf-8")
+        try:
+            self._handle().files.write(marker, payload)
+        except Exception as exc:
+            raise CubeWorkspaceError(f"cannot write restore marker {marker}: {exc}") from exc
+
+    def _restore_user_workspace(self) -> int:
+        """Lazily restore one agent's backup inside a shared user-scope sandbox.
+
+        A shared sandbox is created once for a user, possibly by another agent.
+        Each agent therefore restores its own object-storage prefix the first
+        time it attaches, through a staging directory promoted atomically.
+        Existing non-empty workspaces are never overwritten.
+        """
+        backup = self._workspace_backup
+        if backup is None or self._octop_scope != "user" or not self._octop_agent:
+            return 0
+        if self._restore_marker_matches():
+            return 0
+        root = self.sandbox_workspace_dir
+        qroot = shlex.quote(root)
+        probe = self._run(f"rmdir -- {qroot}")
+        if probe.exit_code != 0:
+            logger.warning(
+                "CubeSandbox workspace %s already has files; skipping restore from %s",
+                root,
+                backup.prefix,
+            )
+            self._write_restore_marker()
+            return 0
+        stage = self._staging_dir()
+        qstage = shlex.quote(stage)
+        self._run(f"rm -rf -- {qstage}")
+        result = self._run(f"mkdir -p -- {qstage}")
+        if result.exit_code != 0:
+            raise CubeWorkspaceError(f"cannot create staging directory {stage}: {result.output.strip()}")
+        try:
+            restored = backup.restore(_RawWorkspaceTarget(self), target_dir=stage)
+        except Exception:
+            self._run(f"rm -rf -- {qstage}")
+            raise
+        if restored:
+            result = self._run(f"mv -- {qstage} {qroot}")
+            if result.exit_code != 0:
+                self._run(f"rm -rf -- {qstage}")
+                raise CubeWorkspaceError(
+                    f"cannot promote restored workspace {stage} to {root}: {result.output.strip()}"
+                )
+        else:
+            self._run(f"rm -rf -- {qstage}")
+            result = self._run(f"mkdir -p -- {qroot}")
+            if result.exit_code != 0:
+                raise CubeWorkspaceError(f"cannot recreate empty workspace {root}: {result.output.strip()}")
+        self._write_restore_marker()
+        return restored
 
     @property
     def id(self) -> str:
@@ -347,6 +511,31 @@ class CubeSandbox(BaseSandbox):
                 continue
             try:
                 self.mkdir_path(str(target.parent))
+                fs.write(str(target), content)
+            except Exception as exc:
+                responses.append(FileUploadResponse(path=path, error=self._file_error(target, exc)))
+            else:
+                responses.append(FileUploadResponse(path=path))
+        return responses
+
+    def _upload_absolute_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        """Write files at already-resolved absolute sandbox paths (staging)."""
+        fs = self._handle().files
+        responses: list[FileUploadResponse] = []
+        created_parents: set[str] = set()
+        for path, content in files:
+            try:
+                target = _virtual_path(path)
+            except ValueError:
+                responses.append(FileUploadResponse(path=path, error=INVALID_PATH))
+                continue
+            try:
+                parent = str(target.parent)
+                if parent not in created_parents:
+                    result = self._run(f"mkdir -p -- {shlex.quote(parent)}")
+                    if result.exit_code != 0:
+                        raise OSError(result.output or f"failed to create {parent}")
+                    created_parents.add(parent)
                 fs.write(str(target), content)
             except Exception as exc:
                 responses.append(FileUploadResponse(path=path, error=self._file_error(target, exc)))
@@ -620,6 +809,16 @@ def _native_timeout(exc: Exception) -> bool:
     import httpx
 
     return isinstance(exc, httpx.TimeoutException)
+
+
+class _RawWorkspaceTarget:
+    """Adapter that writes restore paths without CubeSandbox path remapping."""
+
+    def __init__(self, sandbox: CubeSandbox) -> None:
+        self._sandbox = sandbox
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return self._sandbox._upload_absolute_files(files)
 
 
 def destroy_cube_sandbox(spec: dict[str, Any]) -> bool:

@@ -20,8 +20,43 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WORKSPACE_BASE = "/workspace"
+DEFAULT_WORKSPACE_PREFIX = "/cube-workspaces"
 _READ_BATCH = 32
 _EXEC_TIMEOUT = 120
+
+
+def validate_path_segment(value: str, label: str) -> str:
+    """Return *value* if it is safe to use as a single path segment."""
+    if not isinstance(value, str) or not value or value in {".", ".."}:
+        raise ValueError(f"{label} must be a non-empty path segment")
+    if "/" in value or "\\" in value or "\x00" in value or any(ord(char) < 32 for char in value):
+        raise ValueError(f"{label} contains invalid path characters: {value!r}")
+    return value
+
+
+def normalize_workspace_base(value: str) -> str:
+    """Normalize an absolute sandbox workspace base directory."""
+    raw = str(value).strip().replace("\\", "/")
+    if not raw.startswith("/") or "\x00" in raw:
+        raise ValueError("workspace base must be an absolute sandbox path")
+    if ".." in raw.split("/"):
+        raise ValueError("workspace base must not contain '..'")
+    normalized = posixpath.normpath(raw)
+    if normalized == "/":
+        raise ValueError("workspace base must not be the sandbox root")
+    return normalized
+
+
+def agent_workspace_root(base: str, octop_agent: str, octop_scope: str = "agent") -> str:
+    """Return the workspace root of one agent inside *base*."""
+    if octop_scope not in {"agent", "user"}:
+        raise ValueError("octop_scope must be 'agent' or 'user'")
+    base = normalize_workspace_base(base)
+    if octop_scope == "user":
+        agent = validate_path_segment(octop_agent, "octop_agent")
+        return posixpath.join(base, "agents", agent)
+    return base
 
 
 class CubeWorkspaceError(RuntimeError):
@@ -66,9 +101,14 @@ class CubeWorkspaceBackup:
         """Storage key for a sandbox-relative path."""
         return posixpath.join(self.prefix, relative.lstrip("/"))
 
-    def sandbox_path(self, relative: str) -> str:
-        """Absolute sandbox path for a workspace-relative path."""
-        return posixpath.join(self.sandbox_dir, relative.lstrip("/"))
+    def sandbox_path(self, relative: str, *, target_dir: str | None = None) -> str:
+        """Absolute sandbox path for a workspace-relative path.
+
+        *target_dir* overrides the configured sandbox directory, which lets the
+        caller restore into a staging directory before promoting it atomically.
+        """
+        root = self.sandbox_dir if target_dir is None else normalize_workspace_base(target_dir)
+        return posixpath.join(root, relative.lstrip("/"))
 
     def _relative(self, storage_key: str) -> str | None:
         base = self.prefix.rstrip("/")
@@ -78,7 +118,7 @@ class CubeWorkspaceBackup:
 
     # -- restore -----------------------------------------------------------
 
-    def restore(self, sandbox: Any) -> int:
+    def restore(self, sandbox: Any, *, target_dir: str | None = None) -> int:
         """Copy the stored workspace into *sandbox*; return the file count.
 
         Raises:
@@ -95,14 +135,19 @@ class CubeWorkspaceBackup:
             for (key, relative), response in zip(batch, responses, strict=True):
                 if response.error or response.content is None:
                     raise CubeWorkspaceError(f"cannot read {key} from storage: {response.error or 'empty'}")
-                uploads.append((self.sandbox_path(relative), bytes(response.content)))
+                uploads.append((self.sandbox_path(relative, target_dir=target_dir), bytes(response.content)))
             if uploads:
                 results = sandbox.upload_files(uploads)
                 failed = [item for item in results if item.error]
                 if failed:
                     raise CubeWorkspaceError(f"cannot restore {failed[0].path} into the sandbox: {failed[0].error}")
                 restored += len(uploads)
-        logger.info("Restored %d file(s) from %s into %s", restored, self.prefix, self.sandbox_dir)
+        logger.info(
+            "Restored %d file(s) from %s into %s",
+            restored,
+            self.prefix,
+            target_dir or self.sandbox_dir,
+        )
         return restored
 
     def _list_storage(self) -> list[tuple[str, str]]:
@@ -182,16 +227,41 @@ def workspace_backup_from_spec(
     return CubeWorkspaceBackup(storage=storage, prefix=prefix, sandbox_dir=sandbox_dir, max_files=max_files)
 
 
-def default_workspace_prefix(octop_user: str, octop_agent: str, octop_scope: str) -> str:
-    """Storage prefix shared by every harness replica of one Octop workspace."""
-    if octop_scope == "user":
-        return f"/cube-workspaces/{octop_user}/_shared"
-    return f"/cube-workspaces/{octop_user}/{octop_agent}"
+def default_workspace_prefix(
+    octop_user: str,
+    octop_agent: str,
+    octop_scope: str = "agent",
+    *,
+    base_prefix: str | None = None,
+) -> str:
+    """Per-agent storage prefix shared by every harness replica.
+
+    Both ``agent`` and ``user`` scopes isolate backups by agent: the sandbox
+    scope changes where the workspace lives inside the guest, not who owns the
+    durable copy. *base_prefix* is the root namespace (``/cube-workspaces`` by
+    default); the effective prefix is ``<base>/<user>/<agent>``.
+    """
+    if octop_scope not in {"agent", "user"}:
+        raise ValueError("octop_scope must be 'agent' or 'user'")
+    user = validate_path_segment(octop_user, "octop_user")
+    agent = validate_path_segment(octop_agent, "octop_agent")
+    raw_base = str(base_prefix if base_prefix is not None else DEFAULT_WORKSPACE_PREFIX).strip()
+    base = "/" + raw_base.strip("/")
+    if base == "/":
+        raise ValueError("workspace prefix base must not be empty")
+    if ".." in base.split("/") or "\x00" in base:
+        raise ValueError("workspace prefix base must not contain '..'")
+    return posixpath.join(base, user, agent)
 
 
 __all__ = [
+    "DEFAULT_WORKSPACE_BASE",
+    "DEFAULT_WORKSPACE_PREFIX",
     "CubeWorkspaceBackup",
     "CubeWorkspaceError",
+    "agent_workspace_root",
     "default_workspace_prefix",
+    "normalize_workspace_base",
+    "validate_path_segment",
     "workspace_backup_from_spec",
 ]

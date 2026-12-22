@@ -706,20 +706,31 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
 
     ``workspace_backup`` (a nested backend spec such as ``{"type": "cos", ...}``)
     turns object storage into the durable copy of the sandbox workspace: it is
-    restored into every freshly created sandbox and can be pushed back with
-    ``CubeSandbox.archive_workspace()``. The storage prefix defaults to
-    ``/cube-workspaces/<user>/<agent>`` so all replicas share one mirror.
+    restored into each agent's workspace and can be pushed back with
+    ``CubeSandbox.archive_workspace()``.
+
+    In ``user`` scope the sandbox has one workspace root per agent under
+    ``<workspace_backup_path>/agents/<agent>``. Backups are always isolated per
+    agent: the storage prefix is ``<workspace_backup_prefix>/<user>/<agent>``
+    (``/cube-workspaces`` by default), where ``workspace_backup_prefix`` is the
+    root namespace rather than a literal final prefix.
     """
     from octop_harness.backends.cube_sandbox import CubeSandbox
-    from octop_harness.backends.cube_workspace import default_workspace_prefix, workspace_backup_from_spec
+    from octop_harness.backends.cube_workspace import (
+        DEFAULT_WORKSPACE_BASE,
+        DEFAULT_WORKSPACE_PREFIX,
+        agent_workspace_root,
+        default_workspace_prefix,
+        workspace_backup_from_spec,
+    )
 
     spec = dict(kwargs)
     backup_spec = spec.pop("workspace_backup", None)
-    backup_path = spec.pop("workspace_backup_path", "/workspace")
+    backup_path = spec.pop("workspace_backup_path", DEFAULT_WORKSPACE_BASE)
     backup_prefix = spec.pop("workspace_backup_prefix", None)
     backup_max_files = spec.pop("workspace_backup_max_files", 5000)
     if backup_spec is None:
-        if backup_prefix is not None or backup_max_files != 5000 or backup_path != "/workspace":
+        if backup_prefix is not None or backup_max_files != 5000 or backup_path != DEFAULT_WORKSPACE_BASE:
             raise ValueError("workspace_backup_* options require a workspace_backup spec")
         return CubeSandbox(**spec)
     if "restore_workspace" in spec:
@@ -727,11 +738,19 @@ def _build_cubesandbox(kwargs: dict[str, Any]) -> BackendProtocol:
     user, agent = spec.get("octop_user"), spec.get("octop_agent")
     if not user or not agent:
         raise ValueError("workspace_backup requires octop_user and octop_agent")
-    prefix = backup_prefix or default_workspace_prefix(str(user), str(agent), str(spec.get("octop_scope", "agent")))
+    scope = str(spec.get("octop_scope", "agent"))
+    root = agent_workspace_root(str(backup_path), str(agent), scope)
+    prefix = default_workspace_prefix(
+        str(user),
+        str(agent),
+        scope,
+        base_prefix=backup_prefix if backup_prefix is not None else DEFAULT_WORKSPACE_PREFIX,
+    )
+    spec["workspace_base"] = str(backup_path)
     spec["workspace_backup"] = workspace_backup_from_spec(
         backup_spec,
         prefix=prefix,
-        sandbox_dir=str(backup_path),
+        sandbox_dir=root,
         max_files=int(backup_max_files),
     )
     return CubeSandbox(**spec)
